@@ -13,7 +13,7 @@ SWP_NOSIZE = 0x0001
 SWP_NOMOVE = 0x0002
 SWP_SHOWWINDOW = 0x0040
 
-APP_TITLE_KEYWORD = "StarCraft II"  # 窗口标题通常包含这个
+APP_TITLE_KEYWORD = "星际争霸"  # 窗口标题通常包含这个
 
 def move_mouse_to(x, y):
     """把鼠标移动到屏幕坐标 (x, y)"""

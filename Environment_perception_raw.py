@@ -4,10 +4,10 @@ from tkinter import scrolledtext, ttk, messagebox
 import threading
 import time
 import logging
-
+from uuid import uuid4
 from openai.types.chat.chat_completion_assistant_message_param import FunctionCall
 from pysc2.env import sc2_env
-from pysc2.lib import actions, features, units
+from pysc2.lib import actions, features, units, replay
 import sys
 import numpy as np
 from absl import flags
@@ -63,12 +63,16 @@ class SC2StatusMonitor:
         self.llm_decision_header = ""
         self.last_refresh_time = 0
         self.action_todo = []
+        self.all_history_info = []
+        self.game_data = ""
+        self.auto_refresh_active = False  # 自动刷新状态
+        self.auto_refresh_interval = 5  # 默认自动刷新间隔（秒）
 
         # 存储当前各标签页内容的变量
         self.current_resources = ""
         self.current_buildings = ""
         self.current_units = ""
-        self.current_minerals = ""  # 矿物资源状态
+        self.current_minerals = ""
 
         # 创建UI组件
         self.create_widgets()
@@ -77,10 +81,30 @@ class SC2StatusMonitor:
         self.start_game_thread()
 
     def create_widgets(self):
-        """创建用户界面组件，包含矿物资源标签页"""
+        """创建用户界面组件，包含矿物资源标签页和自动刷新控件"""
         # 顶部控制区
         control_frame = ttk.Frame(self.root, padding=10)
         control_frame.pack(fill=tk.X, side=tk.TOP)
+
+        # 自动刷新控制区
+        auto_refresh_frame = ttk.LabelFrame(control_frame, text="自动刷新设置", padding=5)
+        auto_refresh_frame.pack(side=tk.LEFT, padx=10)
+
+        # 刷新间隔输入
+        ttk.Label(auto_refresh_frame, text="刷新间隔（秒）:").pack(side=tk.LEFT)
+        self.interval_entry = ttk.Entry(auto_refresh_frame, width=5)
+        self.interval_entry.insert(0, str(self.auto_refresh_interval))
+        self.interval_entry.pack(side=tk.LEFT, padx=5)
+
+        # 自动刷新开关按钮
+        self.auto_refresh_btn = ttk.Button(
+            auto_refresh_frame,
+            text="▶ 启动自动刷新",
+            command=self.toggle_auto_refresh,
+            width=15,
+            style="Accent.TButton"
+        )
+        self.auto_refresh_btn.pack(side=tk.LEFT, padx=5)
 
         # 刷新按钮
         self.refresh_btn = ttk.Button(
@@ -181,6 +205,40 @@ class SC2StatusMonitor:
         # 配置按钮样式
         self.style.configure("Accent.TButton", foreground="#0066CC", font=("SimHei", 10, "bold"))
 
+    def toggle_auto_refresh(self):
+        """切换自动刷新状态"""
+        if self.auto_refresh_active:
+            self.auto_refresh_active = False
+            self.auto_refresh_btn.config(text="▶ 启动自动刷新")
+            self._update_progress_label("自动刷新已停止")
+            logging.info("自动刷新已停止")
+        else:
+            try:
+                interval = float(self.interval_entry.get())
+                if interval < 2:
+                    messagebox.showerror("无效输入", "刷新间隔必须≥2秒")
+                    return
+                self.auto_refresh_interval = interval
+                self.auto_refresh_active = True
+                self.auto_refresh_btn.config(text="⏸ 停止自动刷新")
+                self._update_progress_label(f"自动刷新已启动（间隔：{interval}秒）")
+                logging.info(f"自动刷新已启动，间隔：{interval}秒")
+                self.schedule_next_refresh()  # 调度第一次刷新
+            except ValueError:
+                messagebox.showerror("无效输入", "请输入有效的数字（秒）")
+                logging.error("自动刷新间隔输入无效")
+
+    def schedule_next_refresh(self):
+        """调度下一次自动刷新，仅在游戏运行时执行"""
+        if self.auto_refresh_active:
+            with self.lock:
+                if self.game_running and self.env_started:
+                    self.root.after(int(self.auto_refresh_interval * 1000), self.update_status)
+                else:
+                    self._update_progress_label("游戏加载中，暂停自动刷新...")
+                    logging.info("游戏加载中，暂停自动刷新调度")
+                    self.root.after(1000, self.schedule_next_refresh)  # 每秒检查一次游戏状态
+
     # UI工具方法
     def _toggle_text_state(self, text_widget, state):
         try:
@@ -239,12 +297,31 @@ class SC2StatusMonitor:
             logging.info(f"获取大模型完整决策（长度：{len(full_llm_message)} 字符）")
 
             try:
+                self.all_history_info += [
+                    {
+                        "role":"user",
+                        "content": "当前态势" + self.game_data
+                    },
+                    {
+                        "role": "assistant",
+                        "content": full_llm_message
+                    }
+                ]
+                # Save all_history_info to JSON file
+                try:
+                    with open('history.json', 'w', encoding='utf-8') as f:
+                        json.dump(self.all_history_info, f, ensure_ascii=False, indent=2)
+                    logging.info("成功保存 all_history_info 到 history.json")
+                except Exception as e:
+                    stack_info = traceback.format_exc()
+                    error_msg = f"保存 history.json 失败: {str(e)}\n完整追溯:\n{stack_info}"
+                    logging.error(error_msg)
+
                 all_need_actions = json.loads(full_llm_message)
-                move_actions = master_control(self.observation, all_need_actions[0])
-                with self.lock:
-                    self.action_todo += move_actions
+                for all_single_action in all_need_actions:
+                    with self.lock:
+                        self.action_todo += master_control(self.observation, all_single_action)
             except Exception as e:
-                print(e)
                 logging.error(f"解析大模型决策或执行动作失败：{str(e)}", exc_info=True)
 
             self.llm_full_response = ""
@@ -255,6 +332,7 @@ class SC2StatusMonitor:
             self.is_refreshing = False
             self.refresh_btn.config(state=tk.NORMAL)
             self._update_progress_label("✅ 刷新完成（含流式决策）")
+            self.schedule_next_refresh()  # 在LLM决策完成后调度下一次刷新
 
         self.root.after(0, update_ui)
 
@@ -269,6 +347,7 @@ class SC2StatusMonitor:
             self.refresh_btn.config(state=tk.NORMAL)
             self._update_progress_label("❌ 决策生成失败")
             self._show_error_message("大模型错误", error_msg[:300] + "...")
+            self.schedule_next_refresh()  # 在LLM错误后仍调度下一次刷新
 
         self.root.after(0, update_ui)
 
@@ -305,6 +384,40 @@ class SC2StatusMonitor:
             self.root.after(1000, self.check_game_status)
         else:
             self._update_status_label(f"状态: 游戏运行中 - 地图: {self.map_name}")
+            # 如果自动刷新已启用且游戏刚进入运行状态，触发调度
+            if self.auto_refresh_active:
+                self.schedule_next_refresh()
+
+    def _output_final_units(self):
+        """在游戏结束时输出双方兵力统计"""
+        try:
+            unit_lines = self.current_units.split("\n")
+            final_units_output = ["=== 游戏结束 - 双方兵力统计 ==="]
+            capture = False
+            for line in unit_lines:
+                if line.startswith("【友方兵力统计】") or line.startswith("【敌方兵力统计】"):
+                    capture = True
+                    final_units_output.append(line)
+                elif capture and line.startswith("【"):
+                    capture = False
+                elif capture and line.strip():
+                    final_units_output.append(line)
+
+            output_str = "\n".join(final_units_output)
+            logging.info(f"游戏结束，双方兵力统计：\n{output_str}")
+
+            self._toggle_text_state(self.units_text, tk.NORMAL)
+            self.units_text.insert(tk.END, "\n" + "=" * 60 + "\n")
+            self.units_text.insert(tk.END, output_str + "\n")
+            self.units_text.see(tk.END)
+            self._toggle_text_state(self.units_text, tk.DISABLED)
+            return output_str
+
+        except Exception as e:
+            stack_info = traceback.format_exc()
+            error_msg = f"输出最终兵力统计出错: {str(e)}\n完整追溯:\n{stack_info}"
+            logging.error(error_msg)
+            print(f"错误：无法输出兵力统计 - {str(e)}")
 
     def run_game_env(self):
         try:
@@ -321,7 +434,7 @@ class SC2StatusMonitor:
                         feature_dimensions=features.Dimensions(screen=84, minimap=64),
                         use_feature_units=False,
                         use_raw_actions=True,
-                        use_raw_units=True,  # 启用原始单位数据，用于获取矿物信息
+                        use_raw_units=True,
                         raw_resolution=64,
                         use_camera_position=True
                     ),
@@ -329,7 +442,7 @@ class SC2StatusMonitor:
                     step_mul=16,
                     game_steps_per_episode=0,
                     visualize=False,
-                    save_replay_episodes=False
+                    save_replay_episodes=False,
             ) as env:
                 self.env_started = True
                 self.game_running = True
@@ -344,12 +457,34 @@ class SC2StatusMonitor:
                     if not current_actions:
                         timesteps = env.step(actions=[actions.FUNCTIONS.no_op()])
                     else:
-                        print(current_actions)
                         for single_action in current_actions:
                             timesteps = env.step(actions=[single_action])
                         print(f"执行动作: {current_actions}")
                     with self.lock:
-                        self.observation = timesteps[0]
+                        current_obs = timesteps[0]
+                        self.observation = current_obs
+                        if current_obs.last() == True:
+                            sore_cumulative = current_obs.observation["score_cumulative"][0]
+                            self.update_units(current_obs.observation)
+                            end_results = self._output_final_units()
+                            self.all_history_info.append(
+                                {
+                                    "role": "user",
+                                    "content": f"以下是本局游戏统计："
+                                               f"{{你的得分: {sore_cumulative},"
+                                               f"最终双方兵力剩余：{end_results}}}"
+                                },
+                            )
+                            # Save all_history_info to JSON file
+                            try:
+                                with open('history.json', 'w', encoding='utf-8') as f:
+                                    json.dump(self.all_history_info, f, ensure_ascii=False, indent=2)
+                                logging.info("成功保存 all_history_info 到 history.json")
+                            except Exception as e:
+                                stack_info = traceback.format_exc()
+                                error_msg = f"保存 history.json 失败: {str(e)}\n完整追溯:\n{stack_info}"
+                                logging.error(error_msg)
+
                     time.sleep(0.1)
 
         except sc2_env.SC2EnvError as e:
@@ -386,7 +521,6 @@ class SC2StatusMonitor:
 
     # 矿物资源监控核心方法
     def is_mineral_field(self, unit_type_id):
-        """判断单位是否为晶体矿"""
         if isinstance(unit_type_id, (np.ndarray, list)):
             unit_type_id = unit_type_id[0] if len(unit_type_id) > 0 else -1
         unit_type_id = int(unit_type_id)
@@ -399,29 +533,22 @@ class SC2StatusMonitor:
         return unit_type_id in mineral_types
 
     def is_vespene_geyser(self, unit_type_id):
-        """判断单位是否为瓦斯矿（Vespene Geyser），修正官方命名匹配问题"""
         if isinstance(unit_type_id, (np.ndarray, list)):
             unit_type_id = unit_type_id[0] if len(unit_type_id) > 0 else -1
         unit_type_id = int(unit_type_id)
-        # 修正点：按官方枚举名更新瓦斯矿类型ID，包含普通+高容量版本
         geyser_types = {
-            # 1. 中立瓦斯矿本体（普通+高容量）
-            int(units.Neutral.VespeneGeyser),  # 普通瓦斯矿
-            int(units.Neutral.RichVespeneGeyser),  # 高容量瓦斯矿（修正命名顺序）
-            # 2. 人族提炼厂（普通+高容量）
-            int(units.Terran.Refinery),  # 普通提炼厂
-            int(units.Terran.RefineryRich),  # 高容量提炼厂（新增）
-            # 3. 神族提炼厂（普通+高容量）
-            int(units.Protoss.Assimilator),  # 普通同化器
-            int(units.Protoss.AssimilatorRich),  # 高容量同化器（新增）
-            # 4. 虫族提炼厂（普通+高容量）
-            int(units.Zerg.Extractor),  # 普通萃取器
-            int(units.Zerg.ExtractorRich)  # 高容量萃取器（新增）
+            int(units.Neutral.VespeneGeyser),
+            int(units.Neutral.RichVespeneGeyser),
+            int(units.Terran.Refinery),
+            int(units.Terran.RefineryRich),
+            int(units.Protoss.Assimilator),
+            int(units.Protoss.AssimilatorRich),
+            int(units.Zerg.Extractor),
+            int(units.Zerg.ExtractorRich)
         }
         return unit_type_id in geyser_types
 
     def get_mineral_state(self, unit):
-        """获取晶体矿状态（剩余资源、采集状态）"""
         remaining = unit.mineral_contents if hasattr(unit, 'mineral_contents') else 0
         being_harvested = unit.order_length > 0
 
@@ -433,10 +560,8 @@ class SC2StatusMonitor:
             return ("⚪ 未采集", f"剩余资源: {remaining}", "无工人采集")
 
     def get_geyser_state(self, unit, raw_units):
-        """获取瓦斯矿状态（归属、剩余资源、提炼厂状态）"""
         unit_type_id = int(unit.unit_type)
 
-        # 处理提炼厂
         if unit_type_id in [int(units.Terran.Refinery), int(units.Protoss.Assimilator), int(units.Zerg.Extractor)]:
             alliance = unit.alliance
             if alliance == PlayerRelative.SELF:
@@ -449,12 +574,9 @@ class SC2StatusMonitor:
                 owner = "中立"
                 owner_tag = "⚪"
 
-            # 计算提炼厂状态
-            health_pct = (unit.health / self.calculate_max_health(unit.health,
-                                                                  unit.health_ratio)) * 100 if unit.health_ratio > 0 else 0
+            health_pct = (unit.health / self.calculate_max_health(unit.health, unit.health_ratio)) * 100 if unit.health_ratio > 0 else 0
             refinery_state = "正常运行" if health_pct >= 50 else "受损"
 
-            # 匹配关联的瓦斯矿
             geyser_remaining = 0
             for geyser in raw_units:
                 if self.is_vespene_geyser(geyser.unit_type) and geyser.unit_type not in [
@@ -468,12 +590,10 @@ class SC2StatusMonitor:
 
             return (f"{owner_tag} {owner}提炼厂", f"剩余瓦斯: {geyser_remaining}", refinery_state)
         else:
-            # 处理未开发的瓦斯矿
             remaining = unit.vespene_contents if hasattr(unit, 'vespene_contents') else 0
             return ("⚪ 未开发瓦斯矿", f"剩余瓦斯: {remaining}", "无提炼厂")
 
     def update_minerals(self, obs):
-        """更新晶体矿和瓦斯矿状态，包含target_id(Tag)"""
         self._toggle_text_state(self.minerals_text, tk.NORMAL)
         self.minerals_text.delete(1.0, tk.END)
         mineral_content = []
@@ -488,14 +608,11 @@ class SC2StatusMonitor:
                 self.current_minerals = mineral_content_str
                 return
 
-            # 标题与说明
             mineral_content.append("=== 矿物资源状态（含target_id/Tag） ===")
             mineral_content.append("💡 target_id = 单位Tag（唯一标识符，用于精准操作矿物采集）")
             mineral_content.append("📌 晶体矿：提供晶体矿资源，工人可直接采集")
             mineral_content.append("📌 瓦斯矿：需建造提炼厂后采集，提供瓦斯资源\n")
 
-            # 处理晶体矿
-            # 新代码：只保留剩余矿物>0的晶体矿
             mineral_fields = [unit for unit in raw_units if self.is_mineral_field(unit.unit_type) and (
                         hasattr(unit, 'mineral_contents') and unit.mineral_contents > 0)]
             mineral_content.append("【1. 晶体矿状态】")
@@ -503,7 +620,6 @@ class SC2StatusMonitor:
             if not mineral_fields:
                 mineral_content.append("⚠️ 未检测到晶体矿")
             else:
-                # 晶体矿统计
                 mineral_counts = {}
                 for unit in mineral_fields:
                     unit_name = self.get_unit_type_name(unit.unit_type)
@@ -512,10 +628,9 @@ class SC2StatusMonitor:
                 for name, count in sorted(mineral_counts.items()):
                     mineral_content.append(f"• {name}: {count}个")
 
-                # 晶体矿详情（含target_id）
                 mineral_content.append("\n📋 晶体矿详情（target_id=Tag）：")
                 for idx, unit in enumerate(mineral_fields, 1):
-                    target_id = unit.tag  # target_id即单位Tag
+                    target_id = unit.tag
                     state_label, resource_desc, harvest_desc = self.get_mineral_state(unit)
                     unit_name = self.get_unit_type_name(unit.unit_type)
                     pos = f"({unit.x:.0f}, {unit.y:.0f})"
@@ -524,19 +639,14 @@ class SC2StatusMonitor:
                         f"状态: {state_label} | {resource_desc} | {harvest_desc}"
                     )
 
-            # 处理瓦斯矿
-            # 新代码：分两类筛选瓦斯矿，均过滤资源耗尽的情况
             geysers = []
             for unit in raw_units:
                 if self.is_vespene_geyser(unit.unit_type):
                     unit_type_id = int(unit.unit_type)
-                    # 情况1：未开发的中立瓦斯矿（需剩余瓦斯>0）
                     if unit_type_id in [int(units.Neutral.VespeneGeyser), int(units.Neutral.RichVespeneGeyser)]:
                         if hasattr(unit, 'vespene_contents') and unit.vespene_contents > 0:
                             geysers.append(unit)
-                    # 情况2：提炼厂（需关联的瓦斯矿剩余>0）
                     else:
-                        # 匹配提炼厂关联的瓦斯矿，只保留关联瓦斯>0的提炼厂
                         geyser_remaining = 0
                         for g in raw_units:
                             if self.is_vespene_geyser(g.unit_type) and g.unit_type in [int(units.Neutral.VespeneGeyser),
@@ -552,7 +662,6 @@ class SC2StatusMonitor:
             if not geysers:
                 mineral_content.append("⚠️ 未检测到瓦斯矿")
             else:
-                # 瓦斯矿统计
                 geyser_counts = {}
                 for unit in geysers:
                     unit_name = self.get_unit_type_name(unit.unit_type)
@@ -561,10 +670,9 @@ class SC2StatusMonitor:
                 for name, count in sorted(geyser_counts.items()):
                     mineral_content.append(f"• {name}: {count}个")
 
-                # 瓦斯矿详情（含target_id）
                 mineral_content.append("\n📋 瓦斯矿详情（target_id=Tag）：")
                 for idx, unit in enumerate(geysers, 1):
-                    target_id = unit.tag  # target_id即单位Tag
+                    target_id = unit.tag
                     state_label, resource_desc, refinery_state = self.get_geyser_state(unit, raw_units)
                     unit_name = self.get_unit_type_name(unit.unit_type)
                     pos = f"({unit.x:.0f}, {unit.y:.0f})"
@@ -573,7 +681,6 @@ class SC2StatusMonitor:
                         f"状态: {state_label} | {resource_desc} | 提炼厂状态: {refinery_state}"
                     )
 
-            # 更新UI
             mineral_content_str = "\n".join(mineral_content)
             self.minerals_text.insert(tk.END, mineral_content_str + "\n")
             self.current_minerals = mineral_content_str
@@ -590,13 +697,11 @@ class SC2StatusMonitor:
 
     # 其他辅助方法
     def calculate_max_health(self, current_health, health_ratio):
-        """计算最大生命值"""
         if health_ratio == 0 or current_health == 0:
             return current_health
         return round((current_health * 255) / health_ratio)
 
     def get_unit_type_name(self, unit_type_id):
-        """获取单位类型的可读名称"""
         if isinstance(unit_type_id, np.ndarray):
             unit_type_id = int(unit_type_id.item()) if unit_type_id.size > 0 else -1
         elif isinstance(unit_type_id, list):
@@ -618,7 +723,6 @@ class SC2StatusMonitor:
         return f"未知单位({unit_type_id})"
 
     def is_building(self, unit_type_id):
-        """判断单位是否为建筑"""
         if isinstance(unit_type_id, (np.ndarray, list)):
             unit_type_id = unit_type_id[0] if len(unit_type_id) > 0 else -1
         unit_type_id = int(unit_type_id)
@@ -646,11 +750,13 @@ class SC2StatusMonitor:
 
     # 状态更新方法
     def integrate_and_print_all_content(self):
-        """整合所有状态信息"""
         refresh_time = time.strftime('%Y-%m-%d %H:%M:%S')
         integration_header = f"=" * 80
         integration_header += f"\n📋 星际争霸2状态监控 - 完整数据快照（刷新时间：{refresh_time}）\n"
-        integration_header += f"= 包含所有单位Tag/target_id，可用于精确操作和跟踪 =\n"
+        integration_header += f"= 包含所有单位Tag/target_id，可用于精确操作和 Savoie"
+        integration_header += f"= 自动刷新状态: {'开启' if self.auto_refresh_active else '关闭'} =\n"
+        integration_header += f"= 自动刷新间隔: {self.auto_refresh_interval}秒（从大模型决策完成开始计时） =\n"
+        integration_header += f"= 自动刷新计时起点: 大模型决策完成时刻（游戏加载期间暂停计时） =\n"
         integration_header += f"=" * 80 + "\n"
 
         integrated_content = integration_header
@@ -663,15 +769,14 @@ class SC2StatusMonitor:
         integrated_content += f"\n【4. 单位状态（兵力）】\n{self.current_units}\n"
         integrated_content += f"=" * 80 + "\n\n"
 
-        print(integrated_content)
         logging.info("已生成包含矿物target_id的完整状态快照")
         return integrated_content
 
     def update_status(self):
-        """更新所有状态信息"""
         current_time = time.time()
         if current_time - self.last_refresh_time < 2:
-            messagebox.showinfo("冷却中", "请2秒后再刷新（避免频繁调用大模型）")
+            if not self.auto_refresh_active:  # 仅在手动刷新时显示提示
+                messagebox.showinfo("冷却中", "请2秒后再刷新（避免频繁调用大模型）")
             return
         self.last_refresh_time = current_time
 
@@ -685,6 +790,7 @@ class SC2StatusMonitor:
         try:
             with self.lock:
                 is_valid = (self.game_running and
+                            self.env_started and
                             self.observation is not None and
                             hasattr(self.observation, 'observation'))
 
@@ -692,7 +798,7 @@ class SC2StatusMonitor:
                 self._toggle_text_state(self.resources_text, tk.NORMAL)
                 self.resources_text.delete(1.0, tk.END)
 
-                if not self.game_running:
+                if not self.game_running or not self.env_started:
                     msg = "刷新失败：游戏环境未运行\n"
                     msg += "请检查：\n1. 星际争霸2窗口是否正常打开\n"
                     msg += f"2. {self.map_name}地图是否加载成功"
@@ -708,24 +814,25 @@ class SC2StatusMonitor:
                 logging.warning("刷新失败：" + msg)
                 self._update_progress_label("刷新失败")
                 self._update_llm_decision_ui(f"⚠️ 无法获取决策：{msg}")
+                self.is_refreshing = False
+                self.refresh_btn.config(state=tk.NORMAL)
+                self.schedule_next_refresh()  # 在失败后仍调度下一次刷新
                 return
 
             self._update_progress_label("正在获取游戏数据...")
             with self.lock:
                 obs = self.observation.observation
 
-            # 校验必要属性
             required_attrs = ['player', 'score_cumulative', 'raw_units']
             if not all(hasattr(obs, attr) for attr in required_attrs):
                 raise ValueError(f"观测数据缺失关键属性！需包含：{required_attrs}")
 
-            # 更新各类状态
             self._update_progress_label("正在更新基础资源信息...")
             self.update_resources(obs)
             time.sleep(0.2)
 
             self._update_progress_label("正在更新矿物资源信息...")
-            self.update_minerals(obs)  # 矿物资源更新
+            self.update_minerals(obs)
             time.sleep(0.2)
 
             self._update_progress_label("正在更新建筑信息...")
@@ -746,10 +853,8 @@ class SC2StatusMonitor:
                 self._update_status_label(f"状态: 最后刷新于 {time.strftime('%H:%M:%S')}")
                 self._update_progress_label("正在整合数据...")
 
-                # 整合游戏数据
-                game_data = self.integrate_and_print_all_content()
+                self.game_data = self.integrate_and_print_all_content()
 
-                # 初始化决策UI
                 self.llm_decision_header = (
                     f"📅 决策生成时间: {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
                     f"{'=' * 60}\n"
@@ -757,19 +862,18 @@ class SC2StatusMonitor:
                 )
                 self.root.after(0, lambda: self._update_llm_decision_ui(self.llm_decision_header))
 
-                # 停止旧的大模型线程
                 if self.llm_thread and self.llm_thread.is_alive():
                     self._update_progress_label("⚠️ 等待上一次决策完成...")
                     self.llm_thread.join(timeout=3)
 
-                # 启动新的流式调用线程
                 self.llm_thread = threading.Thread(
                     target=Call_LLM.get_llm_decision,
-                    args=(game_data,),
+                    args=(self.game_data,),
                     kwargs={
                         "chunk_callback": self._on_llm_chunk,
                         "finish_callback": self._on_llm_finish,
-                        "error_callback": self._on_llm_error
+                        "error_callback": self._on_llm_error,
+                        "history": self.all_history_info
                     },
                     daemon=True
                 )
@@ -777,16 +881,15 @@ class SC2StatusMonitor:
                 logging.info("大模型流式调用线程已启动")
 
             else:
-                # 未启用大模型时的提示
                 self.llm_decision = (
                     "ℹ️ 未启用大模型决策（if_Call_LLM=False）\n"
                     "如需获取决策，请修改主程序顶部的`if_Call_LLM = True`并重启"
                 )
                 self._update_llm_decision_ui(self.llm_decision)
-                # 恢复UI状态
                 self.is_refreshing = False
                 self.refresh_btn.config(state=tk.NORMAL)
                 self._update_progress_label("✅ 刷新完成（未启用大模型）")
+                self.schedule_next_refresh()  # 在无LLM时调度下一次刷新
 
         except Exception as e:
             stack_info = traceback.format_exc()
@@ -795,24 +898,21 @@ class SC2StatusMonitor:
             self._show_error_message("刷新失败", error_msg)
             self._update_progress_label(f"刷新出错: {str(e)[:20]}...")
             self._update_llm_decision_ui(f"⚠️ 刷新异常：\n{str(e)}")
-            # 恢复UI状态
             self.is_refreshing = False
             self.refresh_btn.config(state=tk.NORMAL)
+            self.schedule_next_refresh()  # 在异常后调度下一次刷新
 
         finally:
             if not (if_Call_LLM and self.llm_thread and self.llm_thread.is_alive()):
                 self.is_refreshing = False
                 self.refresh_btn.config(state=tk.NORMAL)
-            # 3秒后清空进度标签
             self.root.after(3000, lambda: self._update_progress_label(""))
 
     def update_resources(self, obs):
-        """更新基础资源状态信息"""
         self._toggle_text_state(self.resources_text, tk.NORMAL)
         self.resources_text.delete(1.0, tk.END)
 
         try:
-            # 基础资源信息
             player_data = obs.player
             resource_info = [
                 "=== 基础资源状态 ===",
@@ -824,7 +924,6 @@ class SC2StatusMonitor:
                 f"闲置工人: {player_data[Player.idle_worker_count]}"
             ]
 
-            # 累计得分信息
             score_data = obs.score_cumulative
             score_info = [
                 "\n=== 累计统计 ===",
@@ -835,7 +934,6 @@ class SC2StatusMonitor:
                 f"摧毁敌方建筑价值: {score_data[ScoreCumulative.killed_value_structures]}"
             ]
 
-            # 拼接资源内容并更新UI
             resource_content = "\n".join(resource_info + score_info)
             self.resources_text.insert(tk.END, resource_content + "\n")
             self.current_resources = resource_content
@@ -850,7 +948,6 @@ class SC2StatusMonitor:
         self._toggle_text_state(self.resources_text, tk.DISABLED)
 
     def get_building_state(self, current_health, max_health, build_progress):
-        """判断建筑物状态"""
         if 0 < build_progress < 100:
             progress_pct = round(build_progress, 1)
             return ("🟡 建造中", f"建造进度: {progress_pct}%")
@@ -866,7 +963,6 @@ class SC2StatusMonitor:
             return ("🔴 重度受伤", f"生命值: {round(health_pct, 1)}%")
 
     def update_buildings(self, obs):
-        """更新建筑状态信息"""
         self._toggle_text_state(self.buildings_text, tk.NORMAL)
         self.buildings_text.delete(1.0, tk.END)
         building_content = []
@@ -885,7 +981,6 @@ class SC2StatusMonitor:
             building_content.append("=== 建筑状态（含单位Tag） ===")
             building_content.append("💡 Tag是单位的唯一标识符，可用于精确操作和跟踪")
 
-            # 友方建筑处理
             friendly_buildings = [
                 unit for unit in raw_units
                 if unit.alliance == PlayerRelative.SELF
@@ -909,7 +1004,6 @@ class SC2StatusMonitor:
                 building_content.append("\n【友方建筑详情（含状态和Tag）】")
                 for idx, unit in enumerate(friendly_buildings, 1):
                     unit_tag = unit.tag
-                    print(unit.ValidActions())
                     current_health = unit.health
                     max_health = unit.health_ratio
                     build_progress = unit.build_progress
@@ -928,7 +1022,6 @@ class SC2StatusMonitor:
                     )
                 building_content.append("")
 
-            # 敌方建筑处理
             enemy_buildings = [
                 unit for unit in raw_units
                 if unit.alliance == PlayerRelative.ENEMY
@@ -982,7 +1075,6 @@ class SC2StatusMonitor:
         self._toggle_text_state(self.buildings_text, tk.DISABLED)
 
     def get_unit_status(self, order_id):
-        """根据单位指令ID判断状态"""
         status = ""
         order_0, order_1 = int(order_id[0]), int(order_id[1])
         if order_0 == 0 and order_1 == 0:
@@ -994,7 +1086,6 @@ class SC2StatusMonitor:
         return status
 
     def update_units(self, obs):
-        """更新单位状态信息"""
         self._toggle_text_state(self.units_text, tk.NORMAL)
         self.units_text.delete(1.0, tk.END)
         unit_content = []
@@ -1013,7 +1104,6 @@ class SC2StatusMonitor:
             unit_content.append("=== 单位状态（兵力，含单位Tag） ===")
             unit_content.append("💡 Tag是单位的唯一标识符，可用于精确操作和跟踪")
 
-            # 友方单位处理
             friendly_military = [
                 unit for unit in raw_units
                 if unit.alliance == PlayerRelative.SELF
@@ -1054,7 +1144,6 @@ class SC2StatusMonitor:
                     )
                 unit_content.append("")
 
-            # 敌方单位处理
             enemy_military = [
                 unit for unit in raw_units
                 if unit.alliance == PlayerRelative.ENEMY
@@ -1108,9 +1197,9 @@ class SC2StatusMonitor:
         self._toggle_text_state(self.units_text, tk.DISABLED)
 
     def on_exit(self):
-        """退出程序"""
         with self.lock:
             self.game_running = False
+            self.auto_refresh_active = False
         self.root.destroy()
 
 
